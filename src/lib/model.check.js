@@ -160,9 +160,33 @@ const trio = (dates) => [{ id: 1, name: 'Best', mean: 50, sd: 10, pPlay: 1, game
 const busy = P.teamWeek(trio(['mon', 'mon', 'mon']), { starts: 2 })
 assert.ok(Math.abs(busy.mu - 80) < 1e-9 && busy.players.find((p) => p.name === 'Bench').games === 0)
 assert.ok(Math.abs(P.teamWeek(trio(['mon', 'tue', 'wed']), { starts: 2 }).mu - 89) < 1e-9, 'a quiet night starts everyone')
-// The man behind a doubtful starter is his cover: two coin flips in front of him leave a whole slot.
+// The man behind a doubtful starter is his cover: he starts whenever either coin flip in front of
+// him sits, three nights in four. (The old slot-share sum gave him the whole slot: 9, not 6.75.)
 const cover = P.teamWeek(trio(['mon', 'mon', 'mon']).map((p) => (p.id < 3 ? { ...p, pPlay: 0.5 } : p)), { starts: 2 })
-assert.ok(Math.abs(cover.players.find((p) => p.name === 'Bench').mu - 9) < 1e-9)
+assert.ok(Math.abs(cover.players.find((p) => p.name === 'Bench').mu - 6.75) < 1e-9, `cover ${cover.players.find((p) => p.name === 'Bench').mu}`)
+
+// ---------- the exact lineup: legal slots, every night ----------
+// Each case is one the old best-ten-by-expectation sum got wrong.
+const man = (id, pos, mean, q = 1, dates = ['mon']) => ({ id, name: `M${id}`, pos, mean, sd: 0, pPlay: q, dates, games: dates.length })
+const exact = (ps, slots) => P.teamWeek(ps, { slots, levelCv: 0 })
+// Two centres, one C slot: the second centre sits and the guard starts. Best two would be 90.
+assert.ok(Math.abs(exact([man(1, ['C'], 50), man(2, ['C'], 40), man(3, ['PG'], 10)], ['PG', 'C']).mu - 60) < 1e-9, 'a third centre is not a start')
+// Multi-position: the PG/SG man moves to SG so the pure PG can start.
+assert.ok(Math.abs(exact([man(1, ['PG', 'SG'], 40), man(2, ['PG'], 30), man(3, ['SF'], 20)], ['PG', 'SG']).mu - 70) < 1e-9)
+// G and PF/C slots take only their positions; a slot nobody fits stays empty and scores nothing.
+assert.ok(Math.abs(exact([man(1, ['C'], 50), man(2, ['SF'], 40)], ['G', 'PF/C']).mu - 50) < 1e-9, 'empty G slot')
+// IR and bench slots are never starts, even listed among the slots.
+assert.ok(Math.abs(exact([man(1, ['C'], 50), man(2, ['PG'], 40)], ['C', 'IR']).mu - 50) < 1e-9, 'an IR slot holds nobody')
+// Chance and position together: a 50% centre in front of two sure ones. When he plays he takes
+// C and the 40 takes UT; when he sits the 30 starts too. 25 + 40 + 15 = 80; the old sum gave 70.
+const cc = exact([man(1, ['C'], 50, 0.5), man(2, ['C'], 40), man(3, ['C'], 30)], ['C', 'UT'])
+assert.ok(Math.abs(cc.mu - 80) < 1e-9, `chance and slots ${cc.mu}`)
+assert.ok(Math.abs(cc.players.find((p) => p.id === 3).mu - 15) < 1e-9)
+// Eleven men 90% to play for ten slots: the eleventh starts only when one of the ten sits.
+const eleven = exact(Array.from({ length: 11 }, (_, i) => man(i + 1, ['PG'], 50 - i, 0.9)), Array(10).fill('UT'))
+assert.ok(Math.abs(eleven.players.find((p) => p.id === 11).mu - 40 * 0.9 * (1 - 0.9 ** 10)) < 1e-9, 'the eleventh man')
+// No slots given: `starts` utility slots, as before.
+assert.ok(Math.abs(P.teamWeek(trio(['mon', 'mon', 'mon']), { starts: 2 }).mu - exact(trio(['mon', 'mon', 'mon']), ['UT', 'UT']).mu) < 1e-9)
 // Points already scored move the total and add no doubt: they happened.
 const bank = P.teamWeek(trio(['mon', 'tue', 'wed']), { starts: 2, banked: 400 })
 assert.ok(Math.abs(bank.mu - 489) < 1e-9 && bank.sd === P.teamWeek(trio(['mon', 'tue', 'wed']), { starts: 2 }).sd)

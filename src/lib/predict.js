@@ -20,7 +20,7 @@
 // The error is small next to the spread of the players themselves, and it makes the result
 // slightly overconfident in the tails. Phase 8 grades this against what actually happens.
 
-import { normName, tagNews } from './model.js'
+import { fitsSlot, normName, tagNews } from './model.js'
 
 // Abramowitz & Stegun 7.1.26. Accurate to about 1.5e-7, which is far past what this needs.
 export function normalCdf(z) {
@@ -275,7 +275,8 @@ export function opponentFactor(dvp, oppAbbrev, positions = []) {
  * the cap is applied night by night, which is how ESPN applies it: a Wednesday where twelve
  * of your men play still starts ten, and a Monday where four play starts four. Without them
  * the cap is pooled over the week, which is right on average and wrong on the nights that
- * decide close weeks.
+ * decide close weeks. Pass `slots` (the league's slot names, 'PG,SG,...,UT') and each night's
+ * lineup is the best legal one; without them there are `starts` utility slots.
  *
  * `banked` is what the team has already scored this week. It has no spread — it happened —
  * so it moves the total and leaves the variance alone.
@@ -294,8 +295,9 @@ const meanAdj = (p) => (p.adj?.length ? p.adj.reduce((a, b) => a + b, 0) / p.adj
 const playOn = (p, i) => p.play?.[i] ?? p.pPlay
 const meanPlay = (p) => (p.play?.length ? p.play.reduce((a, b) => a + b, 0) / p.play.length : p.pPlay)
 
-export function teamWeek(players, { starts = 10, days = 7, banked = 0, levelCv = LEVEL_CV } = {}) {
-  if (players.some((p) => p.dates?.length)) return nightly(players, starts, banked, levelCv)
+export function teamWeek(players, { starts = 10, slots = null, days = 7, banked = 0, levelCv = LEVEL_CV } = {}) {
+  if (players.some((p) => p.dates?.length)) return nightly(players, slots ?? Array(starts).fill('UT'), banked, levelCv)
+  if (slots) starts = slots.length
   const ranked = [...players].sort((a, b) => b.mean * meanPlay(b) * meanAdj(b) - a.mean * meanPlay(a) * meanAdj(a))
   // You cannot start thirteen men in ten slots. Over the days left there are only so many
   // starts to give, and they go to your best players first — which is what you would do.
@@ -327,16 +329,20 @@ export function teamWeek(players, { starts = 10, days = 7, banked = 0, levelCv =
   return { mu, variance, sd: Math.sqrt(variance), players: perPlayer }
 }
 
-// The cap, one night at a time. Each night the men with a game are taken best first, and
-// each one uses up as much of a slot as he is likely to fill: a starter who is 90% to play
-// leaves a tenth of his slot to whoever is next. So the eleventh man on a busy night is not
-// worth nothing — he is the cover for the ten in front of him — and on a quiet night he is
-// worth his full self. A man is counted on a night only if he is more likely than not to
-// have a slot, which is what `games` reports.
-// ponytail: expected slot share, not an exact lineup. The exact answer is a sum over every
-// combination of who sits; for ten slots that is 2^13 cases a night and changes the total
-// by a point or two.
-function nightly(players, starts, banked, levelCv) {
+// The cap, one night at a time, exactly. Each night some of the men with a game play and some
+// do not; whoever plays, the lineup is the best legal one, positions and all: a third centre
+// sits when there is one C slot and one UT. A man's night is worth his points times the chance
+// that he plays AND makes that lineup. So the man behind a doubtful starter is his cover, worth
+// something on a busy night and his full self on a quiet one, and an eleventh man of eleven at
+// 90% starts only when one of the ten sits (35% of nights, not "the tenth of a slot left over").
+//
+// Given who plays, best value first with augmenting paths (bestLineup's rule) is the best legal
+// lineup: which sets of men can fill distinct slots form a matroid, and greedy is exact on one.
+// So the only sum is over who plays, walked best first. A branch stops as soon as the slots are
+// full or everyone still to come fits, which on most nights is at once.
+// ASSUMPTION: the manager sees who plays before setting the night, as he does with ESPN's
+// per-game locks when he checks before each tip.
+function nightly(players, slots, banked, levelCv) {
   const nights = new Map()
   players.forEach((p, k) => (p.dates || []).forEach((d, i) => {
     if (!nights.has(d)) nights.set(d, [])
@@ -344,18 +350,15 @@ function nightly(players, starts, banked, levelCv) {
   }))
   const acc = players.map(() => ({ mu: 0, variance: 0, games: 0 }))
   for (const slate of nights.values()) {
-    slate.sort((a, b) => players[b.k].mean * b.q * b.f - players[a.k].mean * a.q * a.f)
-    let room = starts
-    for (const { k, f, q } of slate) {
+    const men = slate.filter((x) => x.q > 0).sort((a, b) => players[b.k].mean * b.f - players[a.k].mean * a.f || a.k - b.k)
+    const pStart = startChances(men.map((x) => ({ q: x.q, pos: players[x.k].pos || [] })), slots)
+    men.forEach(({ k, f, q }, j) => {
       const p = players[k]
-      const share = Math.min(1, Math.max(0, room))
-      room -= q
-      if (!share) continue
-      const day = playerDay({ mean: p.mean * f, sd: p.sd * f, pPlay: q * share })
+      const day = playerDay({ mean: p.mean * f, sd: p.sd * f, pPlay: pStart[j] })
       acc[k].mu += day.mu
       acc[k].variance += day.variance
-      if (share >= 0.5) acc[k].games++
-    }
+      if (pStart[j] >= 0.5 * q) acc[k].games++
+    })
   }
   for (const x of acc) x.variance += (levelCv * x.mu) ** 2
   const perPlayer = players.map((p, k) => ({ ...p, ...acc[k] }))
@@ -363,6 +366,54 @@ function nightly(players, starts, banked, levelCv) {
   const mu = banked + acc.reduce((n, x) => n + x.mu, 0)
   const variance = acc.reduce((n, x) => n + x.variance, 0)
   return { mu, variance, sd: Math.sqrt(variance), players: perPlayer }
+}
+
+/**
+ * For men in value order, each { q: chance he plays, pos }, the chance each one plays and is in
+ * the best legal lineup. Exact: a walk over who plays, pruned where the answer is already known.
+ */
+// rankMoves prices one roster against 150 free agents, and a candidate changes only his own
+// nights: the rest repeat, so each answer is kept by who is in the slate, in order.
+const seen = new Map()
+export function startChances(men, slots) {
+  const key = `${slots}|${men.map((m) => `${m.q}:${m.pos}`).join(';')}`
+  if (seen.has(key)) return seen.get(key)
+  if (seen.size > 20000) seen.clear()
+  const out = exact(men, slots)
+  seen.set(key, out)
+  return out
+}
+function exact(men, slots) {
+  const n = men.length
+  const out = new Array(n).fill(0)
+  const fits = men.map((m) => slots.map((s) => fitsSlot(m.pos, s)))
+  // Try to seat man i, moving seated men to other slots they fit. Returns the new seating or null.
+  const seat = (owner, i) => {
+    const o = owner.slice()
+    const go = (j, seen) => {
+      for (let s = 0; s < slots.length; s++) {
+        if (seen[s] || !fits[j][s]) continue
+        seen[s] = true
+        if (o[s] === -1 || go(o[s], seen)) { o[s] = j; return true }
+      }
+      return false
+    }
+    return go(i, new Array(slots.length).fill(false)) ? o : null
+  }
+  const walk = (i, owner, filled, prob) => {
+    if (i >= n || filled >= slots.length || prob <= 0) return
+    // Everyone left fits beside who is seated: each starts whenever he plays.
+    let o = owner
+    for (let j = i; j < n && o; j++) o = seat(o, j)
+    if (o) { for (let j = i; j < n; j++) out[j] += prob * men[j].q; return }
+    const withMe = seat(owner, i)
+    if (!withMe) return walk(i + 1, owner, filled, prob) // no legal slot for him whatever happens
+    out[i] += prob * men[i].q
+    walk(i + 1, withMe, filled + 1, prob * men[i].q)
+    if (men[i].q < 1) walk(i + 1, owner, filled, prob * (1 - men[i].q))
+  }
+  walk(0, slots.map(() => -1), 0, 1)
+  return out
 }
 
 /**

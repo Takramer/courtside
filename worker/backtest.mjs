@@ -19,8 +19,9 @@
 //     form alone. The live blend with ESPN can only be graded by the ledger.
 //   - The injury report. A man who missed his team's last three games is treated as ruled
 //     out, which is roughly what the report would have said. Late scratches are not caught.
-//   - Position slots. Lineups here are the best ten each night, the same simplification
-//     predict.js makes. Real ESPN slots bench a third centre now and then.
+//   - Position slots. Lineups here are the best ten each night (exact over who plays, but
+//     ten utility slots): the worker's G/F/C buckets are too coarse to fill ESPN's PG/SG/SF/PF
+//     slots honestly. The site passes the league's real slots to teamWeek.
 // Engine v2 (2026-11-19): each man is priced the way the site prices him, minutes-first form,
 // a chance of playing per game, back-to-backs and the return discount, through priceGames.
 // The drafts and lineups still use the plain last-25 mean, so v1 and v2 grade the same weeks.
