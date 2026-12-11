@@ -60,7 +60,7 @@ export default function Today({ ctx }) {
       banked: odds ? [odds.me.banked, odds.opp.banked] : [0, 0],
       sdScale: ctx.sdScale, acq, weeksLeft: ctx.linked ? ctx.league.weeksLeft ?? 0 : 0,
     })
-    const week = teamWeek(roster, { starts: slots.length, days: nights.length })
+    const week = teamWeek(roster, { slots, days: nights.length })
     const tonight = roster.filter((p) => p.status !== 'out' && p.dates.includes(today)).length
     return { moves, week, nights, tonight }
   }, [ctx.players, ctx.values, myPlayers, d, odds, ctx.formBy, ctx.dvp, ctx.newsBy, ctx.injuryBy, ctx.league.freeIds, ctx.league.acq, ctx.league.weeksLeft, ctx.taken, ctx.irPlayers, today, s.slots, s.rosterSize, s.ir])

@@ -219,10 +219,9 @@ export default function App() {
 
   const today = etToday()
   const [weekStart, weekEnd] = weekBounds(today)
-  const slotN = s.slots.split(',').map((x) => x.trim()).filter(Boolean).length
   const odds = useMemo(
-    () => weekOdds(ctx, live.data, { today, weekStart, weekEnd, slots: slotN }),
-    [live.data, players, formBy, ddata.data, sdScale, values, injuryBy, newsBy, today, slotN],
+    () => weekOdds(ctx, live.data, { today, weekStart, weekEnd, slots: s.slots.split(',').map((x) => x.trim()).filter(Boolean) }),
+    [live.data, players, formBy, ddata.data, sdScale, values, injuryBy, newsBy, today, s.slots],
   )
   ctx.odds = odds
 

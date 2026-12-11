@@ -35,25 +35,33 @@ function setup(ctx) {
   const { slots, nights = [], roster, opp = null, odds = null, banked = [0, 0], weeksLeft = 0 } = ctx
   const starts = slots.length
   const sdScale = ctx.sdScale ?? odds?.sdScale ?? 1
-  const wk = (ps) => teamWeek(ps, { starts, days: nights.length || 1, banked: banked[0] })
-  const nx = (ps) => teamWeek(ps.map(asNext), { starts, days: 7 })
+  // Every week here is priced on the best legal lineup each night, the league's own slots.
+  const wk = (ps) => teamWeek(ps, { slots, days: nights.length || 1, banked: banked[0] })
+  const nx = (ps) => teamWeek(ps.map(asNext), { slots, days: 7 })
   // Priced opponent players when we have them; todayMoves' odds summary otherwise.
-  const oppWeek = opp ? teamWeek(opp, { starts, days: nights.length || 1, banked: banked[1] })
+  const oppWeek = opp ? teamWeek(opp, { slots, days: nights.length || 1, banked: banked[1] })
     : odds ? { mu: odds.opp.mu, variance: odds.opp.sd ** 2 } : null
   const win = (w) => (oppWeek ? winProbability(w, oppWeek, sdScale) : null)
+  // The numbers every move carries, against `base`: the roster before the move. `after` is the
+  // active roster once it is made. Both are re-optimised lineups, so two moves priced one after
+  // the other are priced together.
+  const pricer = (base) => {
+    const b = wk(base)
+    const bn = nx(base).mu
+    const pb = win(b)
+    return (after) => {
+      const a = wk(after)
+      const gainPts = a.mu - b.mu
+      const gainNext = nx(after).mu - bn
+      const gainWin = oppWeek ? win(a) - pb : null
+      const gainSeason = gainWin == null ? null : gainWin + weeksLeft * SLOPE * gainNext / SD_MARGIN
+      return { gainPts, gainWin, gainNext, gainSeason }
+    }
+  }
   const before = wk(roster)
   const beforeNext = nx(roster)
   const pBefore = win(before)
-  // The numbers every move carries. `after` is the active roster once the move is made.
-  const price = (after) => {
-    const a = wk(after)
-    const gainPts = a.mu - before.mu
-    const gainNext = nx(after).mu - beforeNext.mu
-    const gainWin = oppWeek ? win(a) - pBefore : null
-    const gainSeason = gainWin == null ? null : gainWin + weeksLeft * SLOPE * gainNext / SD_MARGIN
-    return { gainPts, gainWin, gainNext, gainSeason }
-  }
-  return { starts, sdScale, wk, nx, oppWeek, win, before, beforeNext, pBefore, price }
+  return { slots, starts, sdScale, wk, nx, oppWeek, win, before, beforeNext, pBefore, pricer, price: pricer(roster) }
 }
 
 // The bar a roster move has to clear: better for the season, and worth a point this week or next.
@@ -75,8 +83,10 @@ const move = (kind, title, reason, playerIds, { add = null, drop = null, uses = 
  * irOpen, starters, free, odds) plus opp, banked, sdScale, acq, weeksLeft, ir, max. See the
  * spec for every field. Returns Move[] best first; a lone 'hold' when nothing clears the bar.
  *
- * ponytail: teamWeek starts the best ten each night, not the best legal ten, and this inherits
- * it. Fix it there if a third centre ever shows up as a start.
+ * Roster moves are priced in the order they are found (activations, IR, adds, swaps), each
+ * against the roster the moves before it leave, so the gains add up when the list is done
+ * top to bottom. Sorting by value can lift a later move above an earlier one; its gain then
+ * still assumes the earlier one is made.
  */
 export function rankMoves(ctx) {
   const { today, slots, rosterSize, roster, irOpen = 0, starters = null, free = [], ir = [], acq = null, max = 6 } = ctx
@@ -124,73 +134,90 @@ export function rankMoves(ctx) {
   }
 
   // ---- roster moves. One free agent per move, so the list can be done top to bottom.
+  // `cur` is the active roster once the moves found so far are made; `price` prices against it.
+  let cur = roster
+  let price = S.price
+  const made = (next) => { cur = next; price = S.pricer(cur) }
+  const has = (p) => cur.some((q) => q.id === p.id)
   const used = new Set()
   const bestAdd = (keep, pool = free) => {
     let pick = null
     for (const f of pool) {
       if (used.has(f.id)) continue
-      const g = S.price([...keep, f])
+      const g = price([...keep, f])
       if (!pick || byValue({ ...g, uses: 1, title: f.name }, { ...pick.g, uses: 1, title: pick.f.name }) < 0) pick = { f, g }
     }
     return pick
   }
   const plays = (f) => `${last(f.name)} has ${f.dates?.length ?? f.games ?? 0} game${(f.dates?.length ?? f.games) === 1 ? '' : 's'} left, ${f.next?.dates?.length ?? 0} next week`
   const ranked = S.before.players.filter((p) => roster.some((r) => r.id === p.id))
-  const weakest = (pool) => [...pool].sort((a, b) => (ranked.find((r) => r.id === a.id)?.mu ?? 0) - (ranked.find((r) => r.id === b.id)?.mu ?? 0))[0]
+  // Who adds least to the roster as it stands now, so a man just activated is ranked too.
+  const weakest = (pool) => {
+    const now = S.wk(cur).players
+    const mu = (p) => now.find((r) => r.id === p.id)?.mu ?? 0
+    return [...pool].sort((a, b) => mu(a) - mu(b))[0]
+  }
 
   // activate: ESPN blocks every add while an IR man is healthy. First, whatever it is worth.
   const activations = []
   for (const p of ir.filter((q) => !q.irEligible)) {
-    const open = rosterSize - roster.length > 0
-    const drop = open ? null : weakest(roster.filter((q) => !q.locked))
-    const g = S.price([...roster.filter((q) => q.id !== drop?.id), p])
+    const open = rosterSize - cur.length > 0
+    const drop = open ? null : weakest(cur.filter((q) => !q.locked))
+    const after = [...cur.filter((q) => q.id !== drop?.id), p]
+    const g = price(after)
+    // A full roster with every man locked: listed, blocked, and not counted as made.
+    const blocked = !open && !drop ? 'locked' : null
+    if (!blocked) made(after)
     activations.push(move('activate', drop ? `Activate ${p.name}, drop ${drop.name}` : `Activate ${p.name}`,
       `${last(p.name)} is off the injury list; ESPN blocks adds until he leaves IR`,
-      drop ? [p.id, drop.id] : [p.id], { add: p.id, drop: drop?.id ?? null }, g))
+      drop ? [p.id, drop.id] : [p.id], { add: p.id, drop: drop?.id ?? null, blocked }, g))
   }
 
   // ir: an eligible man moves to an open IR spot, and his spot goes to the best free agent.
   let irLeft = irOpen
   const toIR = new Set()
-  for (const p of roster.filter((q) => q.irEligible)) {
+  for (const p of roster.filter((q) => q.irEligible && has(q))) {
     if (irLeft <= 0) break
     irLeft--
     toIR.add(p.id)
-    const keep = roster.filter((q) => q.id !== p.id)
+    const keep = cur.filter((q) => q.id !== p.id)
     const pick = bestAdd(keep)
     const blocked = p.locked ? 'locked' : null
     if (pick && clears(pick.g)) {
       used.add(pick.f.id)
+      made([...keep, pick.f])
       moves.push(move('ir', `Move ${p.name} to IR, add ${pick.f.name}`, `${last(p.name)} is out; ${plays(pick.f)}`,
         [p.id, pick.f.id], { add: pick.f.id, drop: p.id, uses: 1, blocked }, pick.g))
     } else {
       moves.push(move('ir', `Move ${p.name} to IR`, `${last(p.name)} is out; IR frees his spot`, [p.id],
         { drop: p.id, blocked }, { gainPts: 0, gainWin: S.oppWeek ? 0 : null, gainNext: 0, gainSeason: S.oppWeek ? 0 : null }))
+      made(keep)
     }
   }
 
   // add: an open roster spot. A bench-level add earns his gain on nights the roster leaves a
-  // slot empty, so the reason names those nights instead of his games.
-  // ponytail: counts heads against slots, not positions; bestLineup if a slot ever stays open.
+  // slot empty, so the reason names those nights instead of his games. A night counts when he
+  // takes a slot nobody likely to play needs: last in, he never bumps a man (bestLineup).
   const likely = (p, d) => { const i = (p.dates || []).indexOf(d); return i >= 0 && playOf(p, i) >= 0.5 }
   const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
   const fills = (f) => {
-    const open = (ctx.nights || []).filter((d) => d >= today && likely(f, d) && roster.filter((p) => likely(p, d)).length < slots.length)
+    const open = (ctx.nights || []).filter((d) => d >= today && likely(f, d)
+      && !bestLineup([...cur.filter((p) => likely(p, d)), f], slots).benched.some((p) => p.id === f.id))
     if (!open.length) return null
     const days = open.map((d) => DAY[new Date(`${d}T12:00:00Z`).getUTCDay()])
     return `fills your open ${days.length > 1 ? `${days.slice(0, -1).join(', ')} and ${days.at(-1)} slots` : `${days[0]} slot`}`
   }
-  for (let k = 0; k < rosterSize - roster.length; k++) {
-    const pick = bestAdd(roster)
+  while (rosterSize - cur.length > 0) {
+    const pick = bestAdd(cur)
     if (!pick || !clears(pick.g)) break
     used.add(pick.f.id)
     moves.push(move('add', `Add ${pick.f.name}`, fills(pick.f) ?? plays(pick.f), [pick.f.id], { add: pick.f.id, uses: 1 }, pick.g))
+    made([...cur, pick.f])
   }
 
   // swap: the 4 men who add least this week against the 12 best free agents. A locked man is
-  // never offered as a drop.
-  // ponytail: each move is priced alone against today's roster; two moves done together are
-  // close to, not exactly, the sum.
+  // never offered as a drop. Up to three, best first, each priced after the ones before it:
+  // a second pickup who would only sit behind the first is worth what he adds there, not alone.
   const drops = ranked.filter((p) => !p.locked && !toIR.has(p.id)).slice(-4)
   // Off-spec guard: a man who is not out long-term keeps his season value, which
   // weeksLeft x gainNext cannot see: next week stands in for the whole season, so a free agent
@@ -205,21 +232,21 @@ export function rankMoves(ctx) {
   const pool = free.filter((f) => !used.has(f.id))
     .sort((a, b) => b.mean * sum((b.dates || []).map((_, i) => playOf(b, i))) - a.mean * sum((a.dates || []).map((_, i) => playOf(a, i))))
     .slice(0, 12)
-  const pairs = []
-  for (const d of drops) {
-    const keep = roster.filter((q) => q.id !== d.id)
-    for (const f of pool) {
-      if (!worthIt(d, f)) continue
-      const g = S.price([...keep, f])
-      if (clears(g)) pairs.push({ d, f, g, uses: 1, title: f.name, ...g })
+  for (let k = 0; k < 3; k++) {
+    let pick = null
+    for (const d of drops.filter(has)) {
+      const keep = cur.filter((q) => q.id !== d.id)
+      for (const f of pool) {
+        if (used.has(f.id) || !worthIt(d, f)) continue
+        const g = price([...keep, f])
+        const c = { d, f, g, uses: 1, title: f.name, ...g }
+        if (clears(g) && (!pick || byValue(c, pick) < 0)) pick = c
+      }
     }
-  }
-  pairs.sort(byValue)
-  const dropped = new Set()
-  for (const { d, f, g } of pairs) {
-    if (dropped.size >= 3) break
-    if (dropped.has(d.id) || used.has(f.id)) continue
-    dropped.add(d.id); used.add(f.id)
+    if (!pick) break
+    const { d, f, g } = pick
+    used.add(f.id)
+    made([...cur.filter((q) => q.id !== d.id), f])
     const why = d.status === 'out' ? `${last(d.name)} is out; ${plays(f)}` : `${plays(f)}; ${last(d.name)} adds ${r1(d.mu)} this week`
     moves.push(move('swap', `Add ${f.name}, drop ${d.name}`, why, [f.id, d.id], { add: f.id, drop: d.id, uses: 1 }, g))
   }
@@ -336,10 +363,10 @@ export function tradeCheck(ctx, trade) {
   if (alsoDrop.length || alsoAdd.length) assumes.push('The roster is made legal with the drops and adds listed.')
   const future = (ps) => ps.map((p) => ({ ...p, play: (p.dates || []).map(() => (p.longOut ? 0 : playChance({ daysAhead: 3, avail: p.avail ?? 1 }))) }))
   const byWeek = weeks.map((w) => {
-    const b = teamWeek(future(priceWeek(roster, w)), { starts: S.starts, days: 7 })
-    const a = teamWeek(future(priceWeek(after, w)), { starts: S.starts, days: 7 })
+    const b = teamWeek(future(priceWeek(roster, w)), { slots: S.slots, days: 7 })
+    const a = teamWeek(future(priceWeek(after, w)), { slots: S.slots, days: 7 })
     const opp = oppFor(w)
-    const ow = opp ? teamWeek(opp, { starts: S.starts, days: 7 }) : null
+    const ow = opp ? teamWeek(opp, { slots: S.slots, days: 7 }) : null
     const dPts = a.mu - b.mu
     const dWin = ow ? winProbability(a, ow, S.sdScale) - winProbability(b, ow, S.sdScale) : SLOPE * dPts / SD_MARGIN
     return { start: w.start, dPts: r1(dPts), dWin: r4(dWin), weight: w.weight ?? 1 }

@@ -96,7 +96,7 @@ export function weekOdds(ctx, d, { today, weekStart, weekEnd, slots, now = Date.
   if (!mine.players.length || !theirs.players.length) return null
   const daysLeft = Math.max(1, Math.round((Date.parse(`${weekEnd}T12:00:00Z`) - Date.parse(`${today}T12:00:00Z`)) / 864e5) + 1)
   const out = weekOutlook(mine.players, theirs.players, {
-    starts: slots, days: daysLeft, banked: [d.me.week || 0, d.opp.week || 0], sdScale: ctx.sdScale,
+    slots, days: daysLeft, banked: [d.me.week || 0, d.opp.week || 0], sdScale: ctx.sdScale,
   })
   const nights = weekDates(weekStart).filter((x) => x >= today)
   return {

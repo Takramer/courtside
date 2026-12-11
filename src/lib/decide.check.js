@@ -96,8 +96,37 @@ const one = streamPlan({ ...sctx, acq: { limit: 3, used: 2 } })
 assert.ok(one.steps.length <= 1 && one.left === 0, JSON.stringify(one))
 assert.equal(streamPlan({ ...sctx, acq: { limit: 3, used: 3 } }).steps.length, 0)
 
-console.log('decide.check: ok')
-
 // An add into an open spot names the nights it fills (QA: "Add X" read as a season upgrade).
 m = rankMoves({ ...ctx, rosterSize: 3, roster: [B, C], starters: [2, 3], free: [P(10, 20, three)] }).find((x) => x.kind === 'add')
 assert.equal(m.reason, 'fills your open Fri, Sat and Sun slots', JSON.stringify(m))
+
+// ---------- exact lineup and paired moves ----------
+// Slots are legal: with one C slot, a second centre is a bench man, so the guard is the pickup.
+// Best-two-a-night said "Add the centre" (+15 a night) when he could never start.
+const Q = (id, mean, pos) => P(id, mean, three, 1, { pos, val: null, next: { dates: next, adj: next.map(() => 1), play: next.map(() => 1) } })
+const lctx = { today, nights, slots: ['PG', 'C'], rosterSize: 3, roster: [Q(51, 40, ['C']), Q(52, 20, ['PG']), Q(53, 5, ['SF'])],
+  starters: [51, 52], free: [Q(54, 35, ['C']), Q(55, 30, ['PG'])], opp: null, banked: [0, 0], weeksLeft: 5 }
+m = rankMoves(lctx)[0]
+assert.equal(m.add, 55, `the guard, not the centre: ${JSON.stringify(m)}`)
+assert.ok(Math.abs(m.gainPts - 30) < 0.05, JSON.stringify(m)) // 10 a night, three nights
+assert.ok(rankMoves(lctx).every((x) => x.add !== 54), 'a centre who cannot start is never an add')
+
+// Two swaps done together are priced together. With two slots, the first pickup takes the open
+// start and the second would only sit behind him, so the second is not offered at its lone +24.
+const U = (id, mean) => Q(id, mean, ['PG'])
+const pctx = { ...lctx, slots: ['UT', 'UT'], roster: [U(61, 40), U(62, 10), U(63, 5)], starters: [61, 62], free: [U(64, 35), U(65, 34)] }
+const pm = rankMoves(pctx).filter((x) => x.kind === 'swap')
+assert.equal(pm.length, 1, `one swap, not two: ${JSON.stringify(pm)}`)
+assert.equal(pm[0].add, 64)
+
+// An add only "fills an open slot" on nights a slot he fits is open, not when heads < slots.
+m = rankMoves({ ...lctx, roster: [Q(51, 40, ['C']), Q(53, 5, ['SF'])], starters: [51], free: [Q(56, 20, ['C'])] }).find((x) => x.kind === 'add')
+assert.ok(!m || !/fills your open/.test(m.reason), JSON.stringify(m))
+
+// Two men back from IR on a full roster: the second drop is never the man the first brought back.
+// (He was ranked at 0 for not being on the roster the moves started from.)
+const acts = rankMoves({ ...ctx, rosterSize: 4, roster: [B, C, P(4, 8, three), P(6, 9, three)], ir: [P(5, 20, three), P(7, 18, three)] })
+  .filter((x) => x.kind === 'activate')
+assert.deepEqual(acts.map((x) => x.drop), [4, 6], JSON.stringify(acts))
+
+console.log('decide.check: ok')
